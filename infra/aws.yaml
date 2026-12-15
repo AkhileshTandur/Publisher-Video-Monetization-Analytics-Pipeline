@@ -1,0 +1,125 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Scheduled publisher pipeline on ECS Fargate using existing network and database secrets
+Parameters:
+  ImageUri:
+    Type: String
+    Description: ECR image URI built from the project Dockerfile
+  Subnets:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Private subnets with NAT or required VPC endpoints
+  SecurityGroups:
+    Type: List<AWS::EC2::SecurityGroup::Id>
+  MongoSecretArn:
+    Type: String
+    Description: Secrets Manager secret containing the complete MongoDB URI as plaintext
+  PostgresSecretArn:
+    Type: String
+    Description: Secrets Manager secret containing the complete PostgreSQL URI as plaintext
+  Dataset:
+    Type: String
+    Default: aws-demo-v1
+  EventsPerDay:
+    Type: Number
+    Default: 3000
+  ScheduleState:
+    Type: String
+    AllowedValues: [ENABLED, DISABLED]
+    Default: DISABLED
+Resources:
+  Cluster:
+    Type: AWS::ECS::Cluster
+  Logs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 14
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: DatabaseSecrets
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: [!Ref MongoSecretArn, !Ref PostgresSecretArn]
+  Task:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Cpu: '2048'
+      Memory: '4096'
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [FARGATE]
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: pipeline
+          Image: !Ref ImageUri
+          Essential: true
+          Command: [python, '-m', app.pipeline, '--dataset', !Ref Dataset, '--events-per-day', !Sub '${EventsPerDay}']
+          Secrets:
+            - Name: MONGO_URI
+              ValueFrom: !Ref MongoSecretArn
+            - Name: DATABASE_URL
+              ValueFrom: !Ref PostgresSecretArn
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref Logs
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: pipeline
+  SchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: scheduler.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: RunPipeline
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ecs:RunTask
+                Resource: !Ref Task
+                Condition:
+                  ArnEquals:
+                    ecs:cluster: !GetAtt Cluster.Arn
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt ExecutionRole.Arn
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: ecs-tasks.amazonaws.com
+  Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      State: !Ref ScheduleState
+      ScheduleExpression: rate(1 day)
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: !GetAtt Cluster.Arn
+        RoleArn: !GetAtt SchedulerRole.Arn
+        EcsParameters:
+          TaskDefinitionArn: !Ref Task
+          LaunchType: FARGATE
+          NetworkConfiguration:
+            AwsvpcConfiguration:
+              Subnets: !Ref Subnets
+              SecurityGroups: !Ref SecurityGroups
+              AssignPublicIp: DISABLED
+Outputs:
+  ClusterArn:
+    Value: !GetAtt Cluster.Arn
+  TaskDefinition:
+    Value: !Ref Task
